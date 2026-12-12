@@ -53,6 +53,7 @@ func NewCommentWorkerPool(workerCount int) *CommentWorkerPool {
 
 // Args holds all dependencies and configuration needed to run a review session.
 type Args struct {
+	AnalysisEnabled bool
 	// RepoDir is the root of the git repository.
 	RepoDir string
 
@@ -80,6 +81,11 @@ type Args struct {
 
 	// LLM client for model inference.
 	LLMClient llm.LLMClient
+
+	// RetryCollector is the collector the LLMClient reports attempts to. The
+	// agent holds it only to freeze the report at the run boundary. Nil means
+	// this run persists none.
+	RetryCollector *llm.RetryCollector
 
 	// Tool registry mapping tool aliases to implementations.
 	Tools *tool.Registry
@@ -141,7 +147,8 @@ type Args struct {
 	// SealedInput pins this run to commit endpoints a pre-flight resolve already
 	// froze, instead of resolving From/To/Commit or workspace HEAD again. Admission
 	// and code tools must use the same immutable endpoints as the diff.
-	SealedInput *diff.InputResolution
+	SealedInput       *diff.InputResolution
+	WorkspaceSnapshot *diff.WorkspaceSnapshot
 
 	// MaxTokensBudget caps the aggregate token usage (input+output) across the
 	// whole run; dispatch stops once the running total + a per-group look-ahead
@@ -216,13 +223,14 @@ func New(args Args) *Agent {
 			mode = reviewModeString(args.From, args.To, args.Commit)
 		}
 		args.Session = session.New(args.RepoDir, gitBranch, args.Model, session.SessionOptions{
-			ReviewMode:  mode,
-			DiffFrom:    args.From,
-			DiffTo:      args.To,
-			DiffCommit:  args.Commit,
-			ResumedFrom: resumedFromSession(args.Resume),
-			Operation:   session.OperationReview,
-			LLMSource:   args.EndpointSource,
+			AnalysisEnabled: args.AnalysisEnabled,
+			ReviewMode:      mode,
+			DiffFrom:        args.From,
+			DiffTo:          args.To,
+			DiffCommit:      args.Commit,
+			ResumedFrom:     resumedFromSession(args.Resume),
+			Operation:       session.OperationReview,
+			LLMSource:       args.EndpointSource,
 		})
 	}
 	a := &Agent{
@@ -283,7 +291,18 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 
 	// Keep later review work under the incoming parent, not the short-lived parse span.
 	parseCtx, diffSpan := telemetry.StartSpan(ctx, "diff.parse")
-	if err := a.loadDiffs(parseCtx); err != nil {
+	var decisions []fileDecision
+	var kept []model.Diff
+	var counts selectionCounts
+	err := a.loadDiffs(parseCtx)
+	if err == nil {
+		decisions = a.selectFiles(a.diffs)
+		kept, counts = summarizeSelection(decisions)
+		if snapshot := a.args.WorkspaceSnapshot; snapshot != nil {
+			err = snapshot.LoadSelectedContent(parseCtx, a.args.RepoDir, kept)
+		}
+	}
+	if err != nil {
 		diffSpan.End()
 		// The builder already exists (agent.New created session + manifest), but
 		// no item was selected yet. Record the run-level input failure at this
@@ -292,6 +311,9 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 		if b := a.session.Manifest(); b != nil {
 			_ = b.SetRunFailure(session.RunFailureInput, "failed to resolve review input")
 		}
+		// Collector is empty here (no request issued yet); frozen anyway so a future
+		// path issuing requests before this exit cannot silently lose them.
+		a.freezeRetryReport()
 		manifestErr := a.finalizeManifest()
 		// Keep the load failure as the primary cause, but never drop a persistence
 		// failure: a run that could not even write its failed session_end must
@@ -310,15 +332,11 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 	telemetry.SetAttr(diffSpan, "lines.deleted", int64(a.totalDeletions))
 	diffSpan.End()
 
-	// Build the read-only DiffMap from ALL parsed diffs (before filtering)
+	// Build the read-only DiffMap from ALL parsed diffs
 	// so the LLM can query diffs of related but filtered-out files.
 	a.injectDiffMap()
 	a.args.Tools.Freeze()
 
-	// Apply the one pre-dispatch selection — the same call `--preview` makes —
-	// so the set reported here is the set registerCoverage seals below.
-	decisions := a.selectFiles(a.diffs)
-	kept, counts := summarizeSelection(decisions)
 	totalChanged := len(a.diffs)
 	reviewCount := counts.Selected
 	fmt.Fprintf(stdout.Writer(), "[ocr] %d file(s) changed, reviewing %d in %s\n", totalChanged, reviewCount, a.args.RepoDir)
@@ -365,6 +383,8 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 		// run_failure), which is the correct terminal state for "nothing to do".
 		// A persistence failure here is still a delivery error — a clean skip
 		// cannot be claimed if its session_end never reached disk.
+		// Empty here too: grouping and every task run after this point.
+		a.freezeRetryReport()
 		manifestErr := a.finalizeManifest()
 		if ferr := a.session.Finalize(); ferr != nil {
 			manifestErr = errors.Join(manifestErr, fmt.Errorf("finalize session: %w", ferr))
@@ -422,6 +442,8 @@ func (a *Agent) Run(ctx context.Context) ([]model.LlmComment, error) {
 	// and be discarded wholesale. Cheap in the normal case — every job has
 	// already been cancelled by now.
 	a.runner.WaitBackground()
+	// Every request is finalized now, so the report can be frozen.
+	a.freezeRetryReport()
 	// Freeze coverage into the immutable manifest before session_end embeds it,
 	// so the CLI and the persisted session serialize the identical object. A
 	// persistence failure is a delivery error in its own right: when the review
@@ -538,10 +560,11 @@ func (a *Agent) ToolFailures() []llmloop.ToolFailureDetail { return a.runner.Too
 //
 // This is a diagnostic signal, not a terminal state. The stop records a pending
 // failure cause (not a run_failure), so the manifest attributes the undispatched
-// items to failed(budget) and its coverage alone determines the terminal state
-// and exit code: partial/0 whenever anything was covered, failed/non-zero only
-// when the cap left nothing covered. Per-file token/tool-round exhaustion
-// does NOT set this flag — it is an item-level failed(budget) outcome instead.
+// items to failed(budget) and its coverage alone determines the terminal state:
+// partial whenever anything was covered, failed when the cap left nothing
+// covered. The CLI keeps a budget-only partial at exit 0. Exhausting a per-file
+// token or tool-round budget does NOT set this flag — it is an item-level
+// failed(budget) outcome instead.
 func (a *Agent) BudgetExceeded() bool { return a.budgetExceeded.Load() }
 
 // recordWarning adds a non-fatal warning to the agent's warning list.
@@ -587,12 +610,18 @@ func (a *Agent) newDiffProvider() *diff.Provider {
 func (a *Agent) loadDiffs(ctx context.Context) error {
 	provider := a.newDiffProvider()
 
-	parsed, err := provider.GetDiff(ctx)
-	if err != nil {
-		return fmt.Errorf("get diffs: %w", err)
+	if snapshot := a.args.WorkspaceSnapshot; snapshot != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		a.diffs = snapshot.Diffs()
+	} else {
+		parsed, err := provider.GetDiff(ctx)
+		if err != nil {
+			return fmt.Errorf("get diffs: %w", err)
+		}
+		a.diffs = parsed
 	}
-
-	a.diffs = parsed
 
 	// Freeze this run's real commit endpoints and repository identity while the
 	// git-backed provider and a live context are in hand; finalizeManifest reads
@@ -607,7 +636,7 @@ func (a *Agent) loadDiffs(ctx context.Context) error {
 		a.totalDeletions += d.Deletions
 	}
 
-	return nil
+	return ctx.Err()
 }
 
 // injectDiffMap builds a read-only DiffMap from parsed diffs and sets it
@@ -843,8 +872,9 @@ dispatchLoop:
 		reused = a.resumeInfo.ReusedFiles
 	}
 	// A resumed run can still have usable coverage when every newly dispatched
-	// subtask hard-fails. Preserve the legacy all-failed error only when there is
-	// no reused result; otherwise the manifest is partial and must exit 0.
+	// subtask hard-fails. Preserve the dispatcher-level all-failed error only when
+	// there is no reused result; otherwise the manifest is partial and the CLI
+	// decides the process status from the recorded failure classifications.
 	if failed > 0 && failed == dispatched && reused == 0 {
 		// Even when all subtasks failed, some may have produced comments before
 		// hitting the error. Return those comments instead of discarding them.
@@ -982,6 +1012,8 @@ func (a *Agent) manifestMode() string {
 func (a *Agent) manifestInput() session.ManifestInput {
 	in := session.ManifestInput{Mode: a.manifestMode()}
 	switch in.Mode {
+	case session.InputModeWorkspace:
+		in.WorkspaceSnapshot = a.args.WorkspaceSnapshot != nil
 	case session.InputModeRange:
 		in.RequestedFrom = a.args.From
 		in.RequestedHead = a.args.To
@@ -1328,6 +1360,28 @@ func (a *Agent) finalizeManifest() error {
 	}
 	a.session.SetFinalManifest(&m)
 	return nil
+}
+
+// freezeRetryReport freezes this run's retry report into the session. Every
+// terminal path calls it just before finalizeManifest, and the normal path only
+// after WaitBackground: a request still in flight is un-finalized, and Freeze
+// discards the whole report over one such entry.
+//
+// A nil report is the ordinary outcome — Freeze withholds one unless something
+// retried, failed or was cancelled. An error means the collector's invariants
+// were violated, so the report contradicts itself and is published nowhere.
+func (a *Agent) freezeRetryReport() {
+	if a.args.RetryCollector == nil {
+		return
+	}
+	// The in-memory UUID, not a.SessionID(), which is "" when persistence failed:
+	// logical_request_id must stay unique per run, and Freeze rejects an empty
+	// run_id.
+	rep, err := a.args.RetryCollector.Freeze(a.session.SessionID)
+	if err != nil {
+		return
+	}
+	a.session.SetFinalRetryReport(rep)
 }
 
 func resumedFromSession(resume *session.ResumeState) string {
@@ -1863,10 +1917,7 @@ func (a *Agent) executeGroupReviewFilter(ctx context.Context, g FileGroup, from 
 		all := a.args.CommentCollector.CommentsForPath(d.NewPath)
 		start := 0
 		if from != nil {
-			start = from[d.NewPath]
-			if start > len(all) {
-				start = len(all)
-			}
+			start = min(from[d.NewPath], len(all))
 		}
 		for i := start; i < len(all); i++ {
 			candidates = append(candidates, filterCandidate{cm: all[i], pathIdx: i})
